@@ -1,0 +1,1740 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Phone Mirror</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #000; color: #e6e8ec; font: 14px system-ui, sans-serif; overflow: hidden; }
+    button { background: #23252c; color: inherit; border: 1px solid #343741; border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; }
+    button:hover { background: #2d3039; }
+    #login { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: #0e0f12; }
+    #login input { width: 180px; padding: 10px; font-size: 22px; letter-spacing: 6px; text-align: center; background: #17181d; color: inherit; border: 1px solid #343741; border-radius: 8px; }
+    #err { color: #ff8a80; min-height: 1.2em; }
+    #app { display: none; position: fixed; inset: 0; background: #000; }
+    #bar { position: absolute; top: 0; left: 0; right: 0; height: 48px; z-index: 5; display: flex; gap: 8px; align-items: center;
+           padding: 0 12px; background: #17181d; border-bottom: 1px solid #2a2c33; transition: transform .2s; }
+    #bar .sp { flex: 1; }
+    #stage { position: absolute; inset: 48px 0 0 0; }
+    canvas { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; touch-action: none; outline: none; cursor: crosshair; }
+    /* Fullscreen: the picture takes the whole screen; the toolbar slides in when the mouse touches the top edge. */
+    #app.fs #stage { inset: 0; }
+    #app.fs #bar { transform: translateY(-100%); }
+    #app.fs.showbar #bar, #app.fs #bar:hover { transform: none; }
+    #status.ok { color: #7ee787; } #status.warn { color: #f2cc60; }
+    #kb { position: fixed; left: -2000px; top: 0; width: 10px; height: 10px; opacity: 0; }
+    #toast { position: absolute; left: 50%; top: 60px; transform: translateX(-50%); z-index: 7; display: none; max-width: 560px;
+             background: #3a1b1b; border: 1px solid #7a3030; color: #ffc9c9; padding: 8px 14px; border-radius: 10px; font-size: 13px; }
+    #toast.info { background: #12283a; border-color: #2c5a7a; color: #bfe3ff; }
+    #tip { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 6; max-width: 640px; display: none;
+           background: #2b2410; border: 1px solid #6b5a1e; color: #f2e3a0; padding: 10px 14px; border-radius: 10px; font-size: 13px; line-height: 1.45; }
+    #tip code { background: #000a; padding: 1px 5px; border-radius: 4px; user-select: all; }
+    #tip button { float: right; margin-left: 10px; padding: 2px 8px; }
+  </style>
+</head>
+<body>
+<div id="login">
+  <h2>Phone Mirror</h2>
+  <div>Enter the PIN shown on your phone</div>
+  <input id="pin" inputmode="numeric" maxlength="6" autocomplete="off" autofocus>
+  <button id="go">Connect</button>
+  <div id="err"></div>
+</div>
+
+<div id="app">
+  <div id="bar">
+    <button data-nav="back">&#9664; Back</button>
+    <button data-nav="home">&#9679; Home</button>
+    <button data-nav="recents">&#9632; Recents</button>
+    <button data-nav="notifications">Notifications</button>
+    <span class="sp"></span>
+    <span id="status">connecting&hellip;</span>
+    <span id="stats"></span>
+    <button id="snd" title="Phone sound on this computer">Sound: On</button>
+    <button id="fit" title="How the phone picture fills the window">View: Fit</button>
+    <button id="fs">Fullscreen</button>
+    <button id="bye">Disconnect</button>
+  </div>
+  <div id="stage"><canvas id="screen" tabindex="0" width="360" height="800"></canvas></div>
+  <textarea id="kb" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="keyboard input"></textarea>
+  <div id="toast"></div>
+  <div id="tip"></div>
+</div>
+
+<script>
+  (() => {
+    const $ = id => document.getElementById(id);
+    const canvas = $('screen');
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    const kb = $('kb');
+    const focusKb = () => kb.focus({ preventScroll: true });
+    let ws = null, retry = null, pin = '', wantOpen = false, frames = 0, rtt = 0;
+    // H.264 needs WebCodecs, which browsers only expose on https:// or localhost. Otherwise use JPEG.
+    let mode = (typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined') ? 'h264' : 'jpeg';
+
+    // ---------- connection ----------
+    function showLogin(msg) {
+      $('app').style.display = 'none';
+      $('login').style.display = 'flex';
+      $('err').textContent = msg || '';
+      $('pin').focus();
+    }
+    function setStatus(text, cls) { $('status').textContent = text; $('status').className = cls || ''; }
+    const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
+
+    function connect() {
+      clearTimeout(retry);
+      resetVideo();
+      const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+      const sock = new WebSocket(`${scheme}://${location.host}/ws?pin=${encodeURIComponent(pin)}&codec=${mode}`);
+      ws = sock;
+      sock.binaryType = 'arraybuffer';
+      sock.onopen = () => setStatus(mode === 'h264' ? 'connected (H.264)' : 'connected (JPEG)', 'ok');
+      sock.onmessage = e => {
+        if (typeof e.data === 'string') return onText(e.data);
+        const t = new Uint8Array(e.data, 0, 1)[0];
+        if (t === 1) onJpeg(e.data); else if (t === 2 || t === 3) onVideo(e.data, t === 2); else if (t === 4) onAudio(e.data);
+      };
+      sock.onclose = ev => {
+        if (sock !== ws || !wantOpen) return;
+        if (ev.code === 1008) {
+          wantOpen = false;
+          showLogin('Wrong PIN, or too many attempts. Wait a minute and try again.');
+          return;
+        }
+        setStatus('reconnecting\u2026', 'warn');
+        retry = setTimeout(connect, 1000);
+      };
+    }
+    function switchToJpeg() {
+      if (mode === 'jpeg') return;
+      mode = 'jpeg';
+      if (ws) ws.close();   // onclose -> reconnect as JPEG
+    }
+    const kbdMsgs = {
+      no_service: 'Remote control is OFF on the phone. Open the app, tap "Enable remote control", and switch Phone Mirror on in Accessibility.',
+      no_root: 'Android is not letting the service read the screen. Switch Phone Mirror off and on again in Accessibility settings.',
+      no_field: 'No text box is focused on the phone. Click a text box in the picture first (the phone\'s keyboard should pop up), then type.',
+      fail: 'The phone app refused the typed text. This field does not accept remote typing.',
+      error: 'Typing failed on the phone (unexpected error).',
+      ok_a11y: 'Typing works, but for exact, reliable typing (arrows, backspace, any language) switch the phone keyboard to "Phone Mirror keyboard": in the app tap "2. Enable" then "Choose keyboard now".'
+    };
+    let hintShown = false;
+    let toastTimer = null;
+    function kbdResult(r) {
+      const msg = kbdMsgs[r];
+      if (!msg) return;                       // 'ok' / 'paste': nothing to say
+      if (r === 'ok_a11y') { if (hintShown) return; hintShown = true; }
+      const t = $('toast');
+      t.className = r === 'ok_a11y' ? 'info' : '';
+      t.textContent = msg; t.style.display = 'block';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { t.style.display = 'none'; }, 6000);
+    }
+    function onText(s) {
+      let m; try { m = JSON.parse(s); } catch (_) { return; }
+      if (m.t === 'ping') { rtt = Math.round(performance.now() - m.ts); }
+      else if (m.t === 'nocodec') { switchToJpeg(); }
+      else if (m.t === 'audio') { phoneAudio = !!m.on; updateSnd(); }
+      else if (m.t === 'kbd') { kbdResult(m.r); }
+    }
+
+    function start() {
+      pin = $('pin').value.trim();
+      if (!pin) return;
+      wantOpen = true;
+      $('login').style.display = 'none';
+      $('app').style.display = 'block';
+      setStatus('connecting\u2026');
+      if (mode === 'jpeg') showTip();
+      initAudio();
+      connect();
+      focusKb();
+    }
+    $('go').onclick = start;
+    $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') start(); });
+    $('bye').onclick = () => { wantOpen = false; if (ws) ws.close(); showLogin(''); };
+
+    function showTip() {
+      const t = $('tip');
+      t.innerHTML = '<button onclick="this.parentNode.style.display=\'none\'">OK</button>' +
+        '<b>Running in compatibility (JPEG) mode.</b> For smooth, low-latency H.264, Chrome/Edge must treat this address as secure: ' +
+        'open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>' + location.origin +
+        '</code>, set Enabled, relaunch, and reconnect. Or run <code>adb forward tcp:8080 tcp:8080</code> and open <code>http://localhost:8080</code>.';
+      t.style.display = 'block';
+    }
+
+    // ---------- video ----------
+    let latest = null;               // newest decoded picture (VideoFrame or ImageBitmap); older ones are dropped
+    const setLatest = f => { if (latest && latest.close) latest.close(); latest = f; };
+
+    // JPEG (fallback)
+    let decoding = false, pending = null;
+    function onJpeg(buf) {
+      pending = buf;
+      if (!decoding) drainJpeg();
+    }
+    async function drainJpeg() {
+      decoding = true;
+      while (pending) {
+        const b = pending; pending = null;
+        try { setLatest(await createImageBitmap(new Blob([new Uint8Array(b, 1)], { type: 'image/jpeg' }))); } catch (_) {}
+      }
+      decoding = false;
+    }
+
+    // H.264 via WebCodecs. Frames are Annex B; keyframes carry SPS/PPS in front.
+    let dec = null, spsId = '', needKey = true, ts = 0, lastReq = 0, gotFrame = false, errors = 0;
+    function reqKey() {
+      const n = performance.now();
+      if (n - lastReq > 300) { lastReq = n; send({ t: 'keyframe' }); }
+    }
+    function resetVideo() {
+      if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) {} }
+      dec = null; spsId = ''; needKey = true; pending = null;
+    }
+    function parseSps(u) {
+      for (let i = 0; i + 8 < u.length; i++) {
+        if (u[i] === 0 && u[i + 1] === 0 && (u[i + 2] === 1 || (u[i + 2] === 0 && u[i + 3] === 1))) {
+          const n = i + (u[i + 2] === 1 ? 3 : 4);
+          if ((u[n] & 0x1f) === 7) {
+            const h = b => b.toString(16).padStart(2, '0');
+            return { codec: 'avc1.' + h(u[n + 1]) + h(u[n + 2]) + h(u[n + 3]), id: Array.from(u.subarray(n, n + 12)).join(',') };
+          }
+          i = n;
+        }
+      }
+      return null;
+    }
+    function initDecoder(codec) {
+      if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) {} }
+      gotFrame = false;
+      dec = new VideoDecoder({
+        output: f => { gotFrame = true; errors = 0; setLatest(f); },
+        error: () => {
+          dec = null; spsId = ''; needKey = true;
+          if (!gotFrame && ++errors >= 2) switchToJpeg(); else reqKey();
+        }
+      });
+      dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware', avc: { format: 'annexb' } });
+    }
+    function onVideo(buf, key) {
+      const u = new Uint8Array(buf, 1);
+      if (key) {
+        const s = parseSps(u);
+        if (!s) return;
+        if (!dec || dec.state === 'closed' || s.id !== spsId) {
+          try { initDecoder(s.codec); spsId = s.id; } catch (_) { switchToJpeg(); return; }
+        }
+        needKey = false;
+      } else if (needKey || !dec) { reqKey(); return; }
+      if (!key && dec.decodeQueueSize > 6) { needKey = true; reqKey(); return; } // fell behind: resync on next keyframe
+      try {
+        dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: (ts++) * 16667, data: u }));
+      } catch (_) { needKey = true; reqKey(); }
+    }
+
+    // Draw at display rate, always the newest picture.
+    function render() {
+      if (latest) {
+        const f = latest; latest = null;
+        const w = f.displayWidth || f.width, h = f.displayHeight || f.height;
+        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+        ctx.drawImage(f, 0, 0);
+        if (f.close) f.close();
+        frames++;
+      }
+      requestAnimationFrame(render);
+    }
+    requestAnimationFrame(render);
+    setInterval(() => { $('stats').textContent = frames + ' fps' + (rtt ? ' \u00b7 ' + rtt + ' ms' : ''); frames = 0; }, 1000);
+    setInterval(() => send({ t: 'ping', ts: performance.now() }), 2000);
+
+
+    // ---------- audio ----------
+    let actx = null, gain = null, nextT = 0, soundOn = true, phoneAudio = true;
+    function initAudio() {
+      try {
+        if (!actx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          actx = new AC({ sampleRate: 48000, latencyHint: 'interactive' });
+          gain = actx.createGain();
+          gain.connect(actx.destination);
+        }
+        if (actx.state === 'suspended') actx.resume();
+      } catch (_) { actx = null; }
+    }
+    function updateSnd() {
+      $('snd').textContent = !phoneAudio ? 'Sound: unavailable' : soundOn ? 'Sound: On' : 'Sound: Off';
+    }
+    $('snd').onclick = () => {
+      initAudio();
+      soundOn = !soundOn;
+      if (gain) gain.gain.value = soundOn ? 1 : 0;
+      updateSnd(); focusKb();
+    };
+    document.addEventListener('pointerdown', () => { if (actx && actx.state === 'suspended') actx.resume(); });
+    function onAudio(buf) {
+      if (!actx || actx.state !== 'running' || !soundOn) return;
+      const pcm = new Int16Array(buf.slice(1));          // copy: the 1-byte header makes the original misaligned
+      const n = pcm.length >> 1;
+      if (!n) return;
+      const ab = actx.createBuffer(2, n, 48000), l = ab.getChannelData(0), r = ab.getChannelData(1);
+      for (let i = 0; i < n; i++) { l[i] = pcm[2 * i] / 32768; r[i] = pcm[2 * i + 1] / 32768; }
+      const now = actx.currentTime;
+      if (nextT < now + 0.02) nextT = now + 0.06;        // underrun: rebuffer ~60 ms
+      if (nextT > now + 0.25) return;                    // backlog: drop to keep sound in sync with video
+      const src = actx.createBufferSource();
+      src.buffer = ab; src.connect(gain); src.start(nextT);
+      nextT += ab.duration;
+    }
+
+    // ---------- fit modes + fullscreen ----------
+    const fits = [['contain', 'Fit'], ['cover', 'Fill (crop)'], ['fill', 'Stretch']];
+    let fitIdx = 0;
+    $('fit').onclick = () => {
+      fitIdx = (fitIdx + 1) % fits.length;
+      canvas.style.objectFit = fits[fitIdx][0];
+      $('fit').textContent = 'View: ' + fits[fitIdx][1];
+      focusKb();
+    };
+    $('fs').onclick = async () => {
+      try {
+        if (document.fullscreenElement) { await document.exitFullscreen(); return; }
+        await $('app').requestFullscreen({ navigationUI: 'hide' });
+        try { await screen.orientation.lock('landscape'); } catch (_) {}
+      } catch (_) {}
+    };
+    document.addEventListener('fullscreenchange', () => {
+      $('app').classList.toggle('fs', !!document.fullscreenElement);
+      focusKb();
+    });
+    let barTimer = null;
+    document.addEventListener('mousemove', e => {
+      if (e.clientY < 8) {
+        $('app').classList.add('showbar');
+        clearTimeout(barTimer);
+        barTimer = setTimeout(() => $('app').classList.remove('showbar'), 2500);
+      }
+    });
+
+    // Where the phone picture actually sits inside the canvas element (depends on the fit mode).
+    function contentRect() {
+      const r = canvas.getBoundingClientRect(), mode = fits[fitIdx][0];
+      if (mode === 'fill') return r;
+      const k = (mode === 'cover' ? Math.max : Math.min)(r.width / canvas.width, r.height / canvas.height);
+      const w = canvas.width * k, h = canvas.height * k;
+      return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };
+    }
+
+    // ---------- input ----------
+    const clamp = v => Math.min(1, Math.max(0, v));
+    const norm = e => {
+      const r = contentRect();
+      return [clamp((e.clientX - r.left) / r.width), clamp((e.clientY - r.top) / r.height)];
+    };
+    const thin = pts => {
+      if (pts.length <= 120) return pts;
+      const step = Math.ceil(pts.length / 120), out = [];
+      for (let i = 0; i < pts.length; i += step) out.push(pts[i]);
+      out.push(pts[pts.length - 1]);
+      return out;
+    };
+
+    let stroke = null;
+    canvas.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      focusKb();
+      canvas.setPointerCapture(e.pointerId);
+      const [x, y] = norm(e);
+      stroke = { t0: performance.now(), pts: [[x, y, 0]] };
+      e.preventDefault();
+    });
+    canvas.addEventListener('pointermove', e => {
+      if (!stroke) return;
+      const t = Math.round(performance.now() - stroke.t0);
+      if (t - stroke.pts[stroke.pts.length - 1][2] < 16) return;
+      const [x, y] = norm(e);
+      stroke.pts.push([x, y, t]);
+    });
+    canvas.addEventListener('pointerup', e => {
+      if (!stroke) return;
+      const [x, y] = norm(e);
+      stroke.pts.push([x, y, Math.round(performance.now() - stroke.t0)]);
+      send({ t: 'gesture', pts: thin(stroke.pts) });
+      stroke = null;
+    });
+    canvas.addEventListener('pointercancel', () => { stroke = null; });
+    canvas.addEventListener('contextmenu', e => { e.preventDefault(); send({ t: 'nav', a: 'back' }); });
+
+    let lastWheel = 0;
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      const now = performance.now();
+      if (now - lastWheel < 180) return;
+      lastWheel = now;
+      const [x, y] = norm(e);
+      send({ t: 'scroll', x, y, dy: e.deltaY });
+    }, { passive: false });
+
+    // Keyboard: a hidden <textarea> keeps focus, so ordinary typing, IME / other-language input, emoji and Ctrl+V all arrive
+    // as 'input' events. Characters are batched for 40 ms so fast typing doesn't race the phone's text field.
+    const KEYS = ['Backspace', 'Enter', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'Tab'];
+    let buf = '', timer = null;
+    const flush = () => { if (buf) { send({ t: 'text', s: buf }); buf = ''; } timer = null; };
+    const queueText = s => { buf += s; if (!timer) timer = setTimeout(flush, 40); };
+    const takeKb = () => { if (kb.value) queueText(kb.value); kb.value = ''; };
+    kb.addEventListener('input', e => { if (!e.isComposing) takeKb(); });
+    kb.addEventListener('compositionend', takeKb);
+    kb.addEventListener('keydown', e => {
+      if (e.isComposing) return;
+      if (e.ctrlKey && !e.altKey && ['a', 'c', 'x'].includes(e.key.toLowerCase())) {
+        takeKb(); flush(); send({ t: 'key', k: 'ctrl+' + e.key.toLowerCase() }); e.preventDefault();
+      } else if (KEYS.includes(e.key)) { takeKb(); flush(); send({ t: 'key', k: e.key }); e.preventDefault(); }
+      else if (e.key === 'Escape') { send({ t: 'nav', a: 'back' }); e.preventDefault(); }
+    });
+    // Clicking anywhere in the window (except the toolbar) keeps typing aimed at the phone.
+    $('stage').addEventListener('pointerup', focusKb);
+
+    document.querySelectorAll('[data-nav]').forEach(b => {
+      b.onclick = () => { send({ t: 'nav', a: b.dataset.nav }); focusKb(); };
+    });
+  })();
+</script>
+</body>
+</html>
+
+
+
+
+
+
+<!--<!doctype html>-->
+<!--<html lang="en">-->
+<!--<head>-->
+<!--  <meta charset="utf-8">-->
+<!--  <meta name="viewport" content="width=device-width, initial-scale=1">-->
+<!--  <title>Phone Mirror</title>-->
+<!--  <style>-->
+<!--    :root { color-scheme: dark; }-->
+<!--    * { box-sizing: border-box; }-->
+<!--    html, body { margin: 0; height: 100%; background: #000; color: #e6e8ec; font: 14px system-ui, sans-serif; overflow: hidden; }-->
+<!--    button { background: #23252c; color: inherit; border: 1px solid #343741; border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; }-->
+<!--    button:hover { background: #2d3039; }-->
+<!--    #login { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: #0e0f12; }-->
+<!--    #login input { width: 180px; padding: 10px; font-size: 22px; letter-spacing: 6px; text-align: center; background: #17181d; color: inherit; border: 1px solid #343741; border-radius: 8px; }-->
+<!--    #err { color: #ff8a80; min-height: 1.2em; }-->
+<!--    #app { display: none; position: fixed; inset: 0; background: #000; }-->
+<!--    #bar { position: absolute; top: 0; left: 0; right: 0; height: 48px; z-index: 5; display: flex; gap: 8px; align-items: center;-->
+<!--           padding: 0 12px; background: #17181d; border-bottom: 1px solid #2a2c33; transition: transform .2s; }-->
+<!--    #bar .sp { flex: 1; }-->
+<!--    #stage { position: absolute; inset: 48px 0 0 0; }-->
+<!--    canvas { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; touch-action: none; outline: none; cursor: crosshair; }-->
+<!--    /* Fullscreen: the picture takes the whole screen; the toolbar slides in when the mouse touches the top edge. */-->
+<!--    #app.fs #stage { inset: 0; }-->
+<!--    #app.fs #bar { transform: translateY(-100%); }-->
+<!--    #app.fs.showbar #bar, #app.fs #bar:hover { transform: none; }-->
+<!--    #status.ok { color: #7ee787; } #status.warn { color: #f2cc60; }-->
+<!--    #kb { position: fixed; left: -2000px; top: 0; width: 10px; height: 10px; opacity: 0; }-->
+<!--    #toast { position: absolute; left: 50%; top: 60px; transform: translateX(-50%); z-index: 7; display: none; max-width: 560px;-->
+<!--             background: #3a1b1b; border: 1px solid #7a3030; color: #ffc9c9; padding: 8px 14px; border-radius: 10px; font-size: 13px; }-->
+<!--    #tip { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 6; max-width: 640px; display: none;-->
+<!--           background: #2b2410; border: 1px solid #6b5a1e; color: #f2e3a0; padding: 10px 14px; border-radius: 10px; font-size: 13px; line-height: 1.45; }-->
+<!--    #tip code { background: #000a; padding: 1px 5px; border-radius: 4px; user-select: all; }-->
+<!--    #tip button { float: right; margin-left: 10px; padding: 2px 8px; }-->
+<!--  </style>-->
+<!--</head>-->
+<!--<body>-->
+<!--<div id="login">-->
+<!--  <h2>Phone Mirror</h2>-->
+<!--  <div>Enter the PIN shown on your phone</div>-->
+<!--  <input id="pin" inputmode="numeric" maxlength="6" autocomplete="off" autofocus>-->
+<!--  <button id="go">Connect</button>-->
+<!--  <div id="err"></div>-->
+<!--</div>-->
+
+<!--<div id="app">-->
+<!--  <div id="bar">-->
+<!--    <button data-nav="back">&#9664; Back</button>-->
+<!--    <button data-nav="home">&#9679; Home</button>-->
+<!--    <button data-nav="recents">&#9632; Recents</button>-->
+<!--    <button data-nav="notifications">Notifications</button>-->
+<!--    <span class="sp"></span>-->
+<!--    <span id="status">connecting&hellip;</span>-->
+<!--    <span id="stats"></span>-->
+<!--    <button id="snd" title="Phone sound on this computer">Sound: On</button>-->
+<!--    <button id="fit" title="How the phone picture fills the window">View: Fit</button>-->
+<!--    <button id="fs">Fullscreen</button>-->
+<!--    <button id="bye">Disconnect</button>-->
+<!--  </div>-->
+<!--  <div id="stage"><canvas id="screen" tabindex="0" width="360" height="800"></canvas></div>-->
+<!--  <textarea id="kb" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="keyboard input"></textarea>-->
+<!--  <div id="toast"></div>-->
+<!--  <div id="tip"></div>-->
+<!--</div>-->
+
+<!--<script>-->
+<!--  (() => {-->
+<!--    const $ = id => document.getElementById(id);-->
+<!--    const canvas = $('screen');-->
+<!--    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });-->
+<!--    const kb = $('kb');-->
+<!--    const focusKb = () => kb.focus({ preventScroll: true });-->
+<!--    let ws = null, retry = null, pin = '', wantOpen = false, frames = 0, rtt = 0;-->
+<!--    // H.264 needs WebCodecs, which browsers only expose on https:// or localhost. Otherwise use JPEG.-->
+<!--    let mode = (typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined') ? 'h264' : 'jpeg';-->
+
+<!--    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; connection &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;-->
+<!--    function showLogin(msg) {-->
+<!--      $('app').style.display = 'none';-->
+<!--      $('login').style.display = 'flex';-->
+<!--      $('err').textContent = msg || '';-->
+<!--      $('pin').focus();-->
+<!--    }-->
+<!--    function setStatus(text, cls) { $('status').textContent = text; $('status').className = cls || ''; }-->
+<!--    const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };-->
+
+<!--    function connect() {-->
+<!--      clearTimeout(retry);-->
+<!--      resetVideo();-->
+<!--      const scheme = location.protocol === 'https:' ? 'wss' : 'ws';-->
+<!--      const sock = new WebSocket(`${scheme}://${location.host}/ws?pin=${encodeURIComponent(pin)}&codec=${mode}`);-->
+<!--      ws = sock;-->
+<!--      sock.binaryType = 'arraybuffer';-->
+<!--      sock.onopen = () => setStatus(mode === 'h264' ? 'connected (H.264)' : 'connected (JPEG)', 'ok');-->
+<!--      sock.onmessage = e => {-->
+<!--        if (typeof e.data === 'string') return onText(e.data);-->
+<!--        const t = new Uint8Array(e.data, 0, 1)[0];-->
+<!--        if (t === 1) onJpeg(e.data); else if (t === 2 || t === 3) onVideo(e.data, t === 2); else if (t === 4) onAudio(e.data);-->
+<!--      };-->
+<!--      sock.onclose = ev => {-->
+<!--        if (sock !== ws || !wantOpen) return;-->
+<!--        if (ev.code === 1008) {-->
+<!--          wantOpen = false;-->
+<!--          showLogin('Wrong PIN, or too many attempts. Wait a minute and try again.');-->
+<!--          return;-->
+<!--        }-->
+<!--        setStatus('reconnecting\u2026', 'warn');-->
+<!--        retry = setTimeout(connect, 1000);-->
+<!--      };-->
+<!--    }-->
+<!--    function switchToJpeg() {-->
+<!--      if (mode === 'jpeg') return;-->
+<!--      mode = 'jpeg';-->
+<!--      if (ws) ws.close();   // onclose -> reconnect as JPEG-->
+<!--    }-->
+<!--    const kbdMsgs = {-->
+<!--      no_service: 'Remote control is OFF on the phone. Open the app, tap "Enable remote control", and switch Phone Mirror on in Accessibility.',-->
+<!--      no_root: 'Android is not letting the service read the screen. Switch Phone Mirror off and on again in Accessibility settings.',-->
+<!--      no_field: 'No text box is focused on the phone. Click a text box in the picture first (the phone\'s keyboard should pop up), then type.',-->
+<!--      fail: 'The phone app refused the typed text. This field does not accept remote typing.',-->
+<!--      error: 'Typing failed on the phone (unexpected error).'-->
+<!--    };-->
+<!--    let toastTimer = null;-->
+<!--    function kbdResult(r) {-->
+<!--      const msg = kbdMsgs[r];-->
+<!--      if (!msg) return;                       // 'ok' / 'paste': nothing to say-->
+<!--      const t = $('toast');-->
+<!--      t.textContent = msg; t.style.display = 'block';-->
+<!--      clearTimeout(toastTimer);-->
+<!--      toastTimer = setTimeout(() => { t.style.display = 'none'; }, 6000);-->
+<!--    }-->
+<!--    function onText(s) {-->
+<!--      let m; try { m = JSON.parse(s); } catch (_) { return; }-->
+<!--      if (m.t === 'ping') { rtt = Math.round(performance.now() - m.ts); }-->
+<!--      else if (m.t === 'nocodec') { switchToJpeg(); }-->
+<!--      else if (m.t === 'audio') { phoneAudio = !!m.on; updateSnd(); }-->
+<!--      else if (m.t === 'kbd') { kbdResult(m.r); }-->
+<!--    }-->
+
+<!--    function start() {-->
+<!--      pin = $('pin').value.trim();-->
+<!--      if (!pin) return;-->
+<!--      wantOpen = true;-->
+<!--      $('login').style.display = 'none';-->
+<!--      $('app').style.display = 'block';-->
+<!--      setStatus('connecting\u2026');-->
+<!--      if (mode === 'jpeg') showTip();-->
+<!--      initAudio();-->
+<!--      connect();-->
+<!--      focusKb();-->
+<!--    }-->
+<!--    $('go').onclick = start;-->
+<!--    $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') start(); });-->
+<!--    $('bye').onclick = () => { wantOpen = false; if (ws) ws.close(); showLogin(''); };-->
+
+<!--    function showTip() {-->
+<!--      const t = $('tip');-->
+<!--      t.innerHTML = '<button onclick="this.parentNode.style.display=\'none\'">OK</button>' +-->
+<!--        '<b>Running in compatibility (JPEG) mode.</b> For smooth, low-latency H.264, Chrome/Edge must treat this address as secure: ' +-->
+<!--        'open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>' + location.origin +-->
+<!--        '</code>, set Enabled, relaunch, and reconnect. Or run <code>adb forward tcp:8080 tcp:8080</code> and open <code>http://localhost:8080</code>.';-->
+<!--      t.style.display = 'block';-->
+<!--    }-->
+
+<!--    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; video &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;-->
+<!--    let latest = null;               // newest decoded picture (VideoFrame or ImageBitmap); older ones are dropped-->
+<!--    const setLatest = f => { if (latest && latest.close) latest.close(); latest = f; };-->
+
+<!--    // JPEG (fallback)-->
+<!--    let decoding = false, pending = null;-->
+<!--    function onJpeg(buf) {-->
+<!--      pending = buf;-->
+<!--      if (!decoding) drainJpeg();-->
+<!--    }-->
+<!--    async function drainJpeg() {-->
+<!--      decoding = true;-->
+<!--      while (pending) {-->
+<!--        const b = pending; pending = null;-->
+<!--        try { setLatest(await createImageBitmap(new Blob([new Uint8Array(b, 1)], { type: 'image/jpeg' }))); } catch (_) {}-->
+<!--      }-->
+<!--      decoding = false;-->
+<!--    }-->
+
+<!--    // H.264 via WebCodecs. Frames are Annex B; keyframes carry SPS/PPS in front.-->
+<!--    let dec = null, spsId = '', needKey = true, ts = 0, lastReq = 0, gotFrame = false, errors = 0;-->
+<!--    function reqKey() {-->
+<!--      const n = performance.now();-->
+<!--      if (n - lastReq > 300) { lastReq = n; send({ t: 'keyframe' }); }-->
+<!--    }-->
+<!--    function resetVideo() {-->
+<!--      if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) {} }-->
+<!--      dec = null; spsId = ''; needKey = true; pending = null;-->
+<!--    }-->
+<!--    function parseSps(u) {-->
+<!--      for (let i = 0; i + 8 < u.length; i++) {-->
+<!--        if (u[i] === 0 && u[i + 1] === 0 && (u[i + 2] === 1 || (u[i + 2] === 0 && u[i + 3] === 1))) {-->
+<!--          const n = i + (u[i + 2] === 1 ? 3 : 4);-->
+<!--          if ((u[n] & 0x1f) === 7) {-->
+<!--            const h = b => b.toString(16).padStart(2, '0');-->
+<!--            return { codec: 'avc1.' + h(u[n + 1]) + h(u[n + 2]) + h(u[n + 3]), id: Array.from(u.subarray(n, n + 12)).join(',') };-->
+<!--          }-->
+<!--          i = n;-->
+<!--        }-->
+<!--      }-->
+<!--      return null;-->
+<!--    }-->
+<!--    function initDecoder(codec) {-->
+<!--      if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) {} }-->
+<!--      gotFrame = false;-->
+<!--      dec = new VideoDecoder({-->
+<!--        output: f => { gotFrame = true; errors = 0; setLatest(f); },-->
+<!--        error: () => {-->
+<!--          dec = null; spsId = ''; needKey = true;-->
+<!--          if (!gotFrame && ++errors >= 2) switchToJpeg(); else reqKey();-->
+<!--        }-->
+<!--      });-->
+<!--      dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware', avc: { format: 'annexb' } });-->
+<!--    }-->
+<!--    function onVideo(buf, key) {-->
+<!--      const u = new Uint8Array(buf, 1);-->
+<!--      if (key) {-->
+<!--        const s = parseSps(u);-->
+<!--        if (!s) return;-->
+<!--        if (!dec || dec.state === 'closed' || s.id !== spsId) {-->
+<!--          try { initDecoder(s.codec); spsId = s.id; } catch (_) { switchToJpeg(); return; }-->
+<!--        }-->
+<!--        needKey = false;-->
+<!--      } else if (needKey || !dec) { reqKey(); return; }-->
+<!--      if (!key && dec.decodeQueueSize > 6) { needKey = true; reqKey(); return; } // fell behind: resync on next keyframe-->
+<!--      try {-->
+<!--        dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: (ts++) * 16667, data: u }));-->
+<!--      } catch (_) { needKey = true; reqKey(); }-->
+<!--    }-->
+
+<!--    // Draw at display rate, always the newest picture.-->
+<!--    function render() {-->
+<!--      if (latest) {-->
+<!--        const f = latest; latest = null;-->
+<!--        const w = f.displayWidth || f.width, h = f.displayHeight || f.height;-->
+<!--        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }-->
+<!--        ctx.drawImage(f, 0, 0);-->
+<!--        if (f.close) f.close();-->
+<!--        frames++;-->
+<!--      }-->
+<!--      requestAnimationFrame(render);-->
+<!--    }-->
+<!--    requestAnimationFrame(render);-->
+<!--    setInterval(() => { $('stats').textContent = frames + ' fps' + (rtt ? ' \u00b7 ' + rtt + ' ms' : ''); frames = 0; }, 1000);-->
+<!--    setInterval(() => send({ t: 'ping', ts: performance.now() }), 2000);-->
+
+
+<!--    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; audio &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;-->
+<!--    let actx = null, gain = null, nextT = 0, soundOn = true, phoneAudio = true;-->
+<!--    function initAudio() {-->
+<!--      try {-->
+<!--        if (!actx) {-->
+<!--          const AC = window.AudioContext || window.webkitAudioContext;-->
+<!--          actx = new AC({ sampleRate: 48000, latencyHint: 'interactive' });-->
+<!--          gain = actx.createGain();-->
+<!--          gain.connect(actx.destination);-->
+<!--        }-->
+<!--        if (actx.state === 'suspended') actx.resume();-->
+<!--      } catch (_) { actx = null; }-->
+<!--    }-->
+<!--    function updateSnd() {-->
+<!--      $('snd').textContent = !phoneAudio ? 'Sound: unavailable' : soundOn ? 'Sound: On' : 'Sound: Off';-->
+<!--    }-->
+<!--    $('snd').onclick = () => {-->
+<!--      initAudio();-->
+<!--      soundOn = !soundOn;-->
+<!--      if (gain) gain.gain.value = soundOn ? 1 : 0;-->
+<!--      updateSnd(); focusKb();-->
+<!--    };-->
+<!--    document.addEventListener('pointerdown', () => { if (actx && actx.state === 'suspended') actx.resume(); });-->
+<!--    function onAudio(buf) {-->
+<!--      if (!actx || actx.state !== 'running' || !soundOn) return;-->
+<!--      const pcm = new Int16Array(buf.slice(1));          // copy: the 1-byte header makes the original misaligned-->
+<!--      const n = pcm.length >> 1;-->
+<!--      if (!n) return;-->
+<!--      const ab = actx.createBuffer(2, n, 48000), l = ab.getChannelData(0), r = ab.getChannelData(1);-->
+<!--      for (let i = 0; i < n; i++) { l[i] = pcm[2 * i] / 32768; r[i] = pcm[2 * i + 1] / 32768; }-->
+<!--      const now = actx.currentTime;-->
+<!--      if (nextT < now + 0.02) nextT = now + 0.06;        // underrun: rebuffer ~60 ms-->
+<!--      if (nextT > now + 0.25) return;                    // backlog: drop to keep sound in sync with video-->
+<!--      const src = actx.createBufferSource();-->
+<!--      src.buffer = ab; src.connect(gain); src.start(nextT);-->
+<!--      nextT += ab.duration;-->
+<!--    }-->
+
+<!--    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; fit modes + fullscreen &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;-->
+<!--    const fits = [['contain', 'Fit'], ['cover', 'Fill (crop)'], ['fill', 'Stretch']];-->
+<!--    let fitIdx = 0;-->
+<!--    $('fit').onclick = () => {-->
+<!--      fitIdx = (fitIdx + 1) % fits.length;-->
+<!--      canvas.style.objectFit = fits[fitIdx][0];-->
+<!--      $('fit').textContent = 'View: ' + fits[fitIdx][1];-->
+<!--      focusKb();-->
+<!--    };-->
+<!--    $('fs').onclick = async () => {-->
+<!--      try {-->
+<!--        if (document.fullscreenElement) { await document.exitFullscreen(); return; }-->
+<!--        await $('app').requestFullscreen({ navigationUI: 'hide' });-->
+<!--        try { await screen.orientation.lock('landscape'); } catch (_) {}-->
+<!--      } catch (_) {}-->
+<!--    };-->
+<!--    document.addEventListener('fullscreenchange', () => {-->
+<!--      $('app').classList.toggle('fs', !!document.fullscreenElement);-->
+<!--      focusKb();-->
+<!--    });-->
+<!--    let barTimer = null;-->
+<!--    document.addEventListener('mousemove', e => {-->
+<!--      if (e.clientY < 8) {-->
+<!--        $('app').classList.add('showbar');-->
+<!--        clearTimeout(barTimer);-->
+<!--        barTimer = setTimeout(() => $('app').classList.remove('showbar'), 2500);-->
+<!--      }-->
+<!--    });-->
+
+<!--    // Where the phone picture actually sits inside the canvas element (depends on the fit mode).-->
+<!--    function contentRect() {-->
+<!--      const r = canvas.getBoundingClientRect(), mode = fits[fitIdx][0];-->
+<!--      if (mode === 'fill') return r;-->
+<!--      const k = (mode === 'cover' ? Math.max : Math.min)(r.width / canvas.width, r.height / canvas.height);-->
+<!--      const w = canvas.width * k, h = canvas.height * k;-->
+<!--      return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };-->
+<!--    }-->
+
+<!--    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; input &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;-->
+<!--    const clamp = v => Math.min(1, Math.max(0, v));-->
+<!--    const norm = e => {-->
+<!--      const r = contentRect();-->
+<!--      return [clamp((e.clientX - r.left) / r.width), clamp((e.clientY - r.top) / r.height)];-->
+<!--    };-->
+<!--    const thin = pts => {-->
+<!--      if (pts.length <= 120) return pts;-->
+<!--      const step = Math.ceil(pts.length / 120), out = [];-->
+<!--      for (let i = 0; i < pts.length; i += step) out.push(pts[i]);-->
+<!--      out.push(pts[pts.length - 1]);-->
+<!--      return out;-->
+<!--    };-->
+
+<!--    let stroke = null;-->
+<!--    canvas.addEventListener('pointerdown', e => {-->
+<!--      if (e.pointerType === 'mouse' && e.button !== 0) return;-->
+<!--      focusKb();-->
+<!--      canvas.setPointerCapture(e.pointerId);-->
+<!--      const [x, y] = norm(e);-->
+<!--      stroke = { t0: performance.now(), pts: [[x, y, 0]] };-->
+<!--      e.preventDefault();-->
+<!--    });-->
+<!--    canvas.addEventListener('pointermove', e => {-->
+<!--      if (!stroke) return;-->
+<!--      const t = Math.round(performance.now() - stroke.t0);-->
+<!--      if (t - stroke.pts[stroke.pts.length - 1][2] < 16) return;-->
+<!--      const [x, y] = norm(e);-->
+<!--      stroke.pts.push([x, y, t]);-->
+<!--    });-->
+<!--    canvas.addEventListener('pointerup', e => {-->
+<!--      if (!stroke) return;-->
+<!--      const [x, y] = norm(e);-->
+<!--      stroke.pts.push([x, y, Math.round(performance.now() - stroke.t0)]);-->
+<!--      send({ t: 'gesture', pts: thin(stroke.pts) });-->
+<!--      stroke = null;-->
+<!--    });-->
+<!--    canvas.addEventListener('pointercancel', () => { stroke = null; });-->
+<!--    canvas.addEventListener('contextmenu', e => { e.preventDefault(); send({ t: 'nav', a: 'back' }); });-->
+
+<!--    let lastWheel = 0;-->
+<!--    canvas.addEventListener('wheel', e => {-->
+<!--      e.preventDefault();-->
+<!--      const now = performance.now();-->
+<!--      if (now - lastWheel < 180) return;-->
+<!--      lastWheel = now;-->
+<!--      const [x, y] = norm(e);-->
+<!--      send({ t: 'scroll', x, y, dy: e.deltaY });-->
+<!--    }, { passive: false });-->
+
+<!--    // Keyboard: a hidden <textarea> keeps focus, so ordinary typing, IME / other-language input, emoji and Ctrl+V all arrive-->
+<!--    // as 'input' events. Characters are batched for 40 ms so fast typing doesn't race the phone's text field.-->
+<!--    let buf = '', timer = null;-->
+<!--    const flush = () => { if (buf) { send({ t: 'text', s: buf }); buf = ''; } timer = null; };-->
+<!--    const queueText = s => { buf += s; if (!timer) timer = setTimeout(flush, 40); };-->
+<!--    const takeKb = () => { if (kb.value) queueText(kb.value); kb.value = ''; };-->
+<!--    kb.addEventListener('input', e => { if (!e.isComposing) takeKb(); });-->
+<!--    kb.addEventListener('compositionend', takeKb);-->
+<!--    kb.addEventListener('keydown', e => {-->
+<!--      if (e.isComposing) return;-->
+<!--      if (e.key === 'Backspace' || e.key === 'Enter') { takeKb(); flush(); send({ t: 'key', k: e.key }); e.preventDefault(); }-->
+<!--      else if (e.key === 'Escape') { send({ t: 'nav', a: 'back' }); e.preventDefault(); }-->
+<!--    });-->
+<!--    // Clicking anywhere in the window (except the toolbar) keeps typing aimed at the phone.-->
+<!--    $('stage').addEventListener('pointerup', focusKb);-->
+
+<!--    document.querySelectorAll('[data-nav]').forEach(b => {-->
+<!--      b.onclick = () => { send({ t: 'nav', a: b.dataset.nav }); focusKb(); };-->
+<!--    });-->
+<!--  })();-->
+<!--</script>-->
+<!--</body>-->
+<!--</html>-->
+
+
+
+
+
+
+
+<!--&lt;!&ndash;<!doctype html>&ndash;&gt;-->
+<!--&lt;!&ndash;<html lang="en">&ndash;&gt;-->
+<!--&lt;!&ndash;<head>&ndash;&gt;-->
+<!--&lt;!&ndash;  <meta charset="utf-8">&ndash;&gt;-->
+<!--&lt;!&ndash;  <meta name="viewport" content="width=device-width, initial-scale=1">&ndash;&gt;-->
+<!--&lt;!&ndash;  <title>Phone Mirror</title>&ndash;&gt;-->
+<!--&lt;!&ndash;  <style>&ndash;&gt;-->
+<!--&lt;!&ndash;    :root { color-scheme: dark; }&ndash;&gt;-->
+<!--&lt;!&ndash;    * { box-sizing: border-box; }&ndash;&gt;-->
+<!--&lt;!&ndash;    html, body { margin: 0; height: 100%; background: #000; color: #e6e8ec; font: 14px system-ui, sans-serif; overflow: hidden; }&ndash;&gt;-->
+<!--&lt;!&ndash;    button { background: #23252c; color: inherit; border: 1px solid #343741; border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; }&ndash;&gt;-->
+<!--&lt;!&ndash;    button:hover { background: #2d3039; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #login { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: #0e0f12; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #login input { width: 180px; padding: 10px; font-size: 22px; letter-spacing: 6px; text-align: center; background: #17181d; color: inherit; border: 1px solid #343741; border-radius: 8px; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #err { color: #ff8a80; min-height: 1.2em; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #app { display: none; position: fixed; inset: 0; background: #000; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #bar { position: absolute; top: 0; left: 0; right: 0; height: 48px; z-index: 5; display: flex; gap: 8px; align-items: center;&ndash;&gt;-->
+<!--&lt;!&ndash;           padding: 0 12px; background: #17181d; border-bottom: 1px solid #2a2c33; transition: transform .2s; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #bar .sp { flex: 1; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #stage { position: absolute; inset: 48px 0 0 0; }&ndash;&gt;-->
+<!--&lt;!&ndash;    canvas { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; touch-action: none; outline: none; cursor: crosshair; }&ndash;&gt;-->
+<!--&lt;!&ndash;    /* Fullscreen: the picture takes the whole screen; the toolbar slides in when the mouse touches the top edge. */&ndash;&gt;-->
+<!--&lt;!&ndash;    #app.fs #stage { inset: 0; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #app.fs #bar { transform: translateY(-100%); }&ndash;&gt;-->
+<!--&lt;!&ndash;    #app.fs.showbar #bar, #app.fs #bar:hover { transform: none; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #status.ok { color: #7ee787; } #status.warn { color: #f2cc60; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #kb { position: fixed; left: -2000px; top: 0; width: 10px; height: 10px; opacity: 0; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #tip { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 6; max-width: 640px; display: none;&ndash;&gt;-->
+<!--&lt;!&ndash;           background: #2b2410; border: 1px solid #6b5a1e; color: #f2e3a0; padding: 10px 14px; border-radius: 10px; font-size: 13px; line-height: 1.45; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #tip code { background: #000a; padding: 1px 5px; border-radius: 4px; user-select: all; }&ndash;&gt;-->
+<!--&lt;!&ndash;    #tip button { float: right; margin-left: 10px; padding: 2px 8px; }&ndash;&gt;-->
+<!--&lt;!&ndash;  </style>&ndash;&gt;-->
+<!--&lt;!&ndash;</head>&ndash;&gt;-->
+<!--&lt;!&ndash;<body>&ndash;&gt;-->
+<!--&lt;!&ndash;<div id="login">&ndash;&gt;-->
+<!--&lt;!&ndash;  <h2>Phone Mirror</h2>&ndash;&gt;-->
+<!--&lt;!&ndash;  <div>Enter the PIN shown on your phone</div>&ndash;&gt;-->
+<!--&lt;!&ndash;  <input id="pin" inputmode="numeric" maxlength="6" autocomplete="off" autofocus>&ndash;&gt;-->
+<!--&lt;!&ndash;  <button id="go">Connect</button>&ndash;&gt;-->
+<!--&lt;!&ndash;  <div id="err"></div>&ndash;&gt;-->
+<!--&lt;!&ndash;</div>&ndash;&gt;-->
+
+<!--&lt;!&ndash;<div id="app">&ndash;&gt;-->
+<!--&lt;!&ndash;  <div id="bar">&ndash;&gt;-->
+<!--&lt;!&ndash;    <button data-nav="back">&#9664; Back</button>&ndash;&gt;-->
+<!--&lt;!&ndash;    <button data-nav="home">&#9679; Home</button>&ndash;&gt;-->
+<!--&lt;!&ndash;    <button data-nav="recents">&#9632; Recents</button>&ndash;&gt;-->
+<!--&lt;!&ndash;    <button data-nav="notifications">Notifications</button>&ndash;&gt;-->
+<!--&lt;!&ndash;    <span class="sp"></span>&ndash;&gt;-->
+<!--&lt;!&ndash;    <span id="status">connecting&hellip;</span>&ndash;&gt;-->
+<!--&lt;!&ndash;    <span id="stats"></span>&ndash;&gt;-->
+<!--&lt;!&ndash;    <button id="snd" title="Phone sound on this computer">Sound: On</button>&ndash;&gt;-->
+<!--&lt;!&ndash;    <button id="fit" title="How the phone picture fills the window">View: Fit</button>&ndash;&gt;-->
+<!--&lt;!&ndash;    <button id="fs">Fullscreen</button>&ndash;&gt;-->
+<!--&lt;!&ndash;    <button id="bye">Disconnect</button>&ndash;&gt;-->
+<!--&lt;!&ndash;  </div>&ndash;&gt;-->
+<!--&lt;!&ndash;  <div id="stage"><canvas id="screen" tabindex="0" width="360" height="800"></canvas></div>&ndash;&gt;-->
+<!--&lt;!&ndash;  <textarea id="kb" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="keyboard input"></textarea>&ndash;&gt;-->
+<!--&lt;!&ndash;  <div id="tip"></div>&ndash;&gt;-->
+<!--&lt;!&ndash;</div>&ndash;&gt;-->
+
+<!--&lt;!&ndash;<script>&ndash;&gt;-->
+<!--&lt;!&ndash;  (() => {&ndash;&gt;-->
+<!--&lt;!&ndash;    const $ = id => document.getElementById(id);&ndash;&gt;-->
+<!--&lt;!&ndash;    const canvas = $('screen');&ndash;&gt;-->
+<!--&lt;!&ndash;    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });&ndash;&gt;-->
+<!--&lt;!&ndash;    const kb = $('kb');&ndash;&gt;-->
+<!--&lt;!&ndash;    const focusKb = () => kb.focus({ preventScroll: true });&ndash;&gt;-->
+<!--&lt;!&ndash;    let ws = null, retry = null, pin = '', wantOpen = false, frames = 0, rtt = 0;&ndash;&gt;-->
+<!--&lt;!&ndash;    // H.264 needs WebCodecs, which browsers only expose on https:// or localhost. Otherwise use JPEG.&ndash;&gt;-->
+<!--&lt;!&ndash;    let mode = (typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined') ? 'h264' : 'jpeg';&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; connection &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;-->
+<!--&lt;!&ndash;    function showLogin(msg) {&ndash;&gt;-->
+<!--&lt;!&ndash;      $('app').style.display = 'none';&ndash;&gt;-->
+<!--&lt;!&ndash;      $('login').style.display = 'flex';&ndash;&gt;-->
+<!--&lt;!&ndash;      $('err').textContent = msg || '';&ndash;&gt;-->
+<!--&lt;!&ndash;      $('pin').focus();&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    function setStatus(text, cls) { $('status').textContent = text; $('status').className = cls || ''; }&ndash;&gt;-->
+<!--&lt;!&ndash;    const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };&ndash;&gt;-->
+
+<!--&lt;!&ndash;    function connect() {&ndash;&gt;-->
+<!--&lt;!&ndash;      clearTimeout(retry);&ndash;&gt;-->
+<!--&lt;!&ndash;      resetVideo();&ndash;&gt;-->
+<!--&lt;!&ndash;      const scheme = location.protocol === 'https:' ? 'wss' : 'ws';&ndash;&gt;-->
+<!--&lt;!&ndash;      const sock = new WebSocket(`${scheme}://${location.host}/ws?pin=${encodeURIComponent(pin)}&codec=${mode}`);&ndash;&gt;-->
+<!--&lt;!&ndash;      ws = sock;&ndash;&gt;-->
+<!--&lt;!&ndash;      sock.binaryType = 'arraybuffer';&ndash;&gt;-->
+<!--&lt;!&ndash;      sock.onopen = () => setStatus(mode === 'h264' ? 'connected (H.264)' : 'connected (JPEG)', 'ok');&ndash;&gt;-->
+<!--&lt;!&ndash;      sock.onmessage = e => {&ndash;&gt;-->
+<!--&lt;!&ndash;        if (typeof e.data === 'string') return onText(e.data);&ndash;&gt;-->
+<!--&lt;!&ndash;        const t = new Uint8Array(e.data, 0, 1)[0];&ndash;&gt;-->
+<!--&lt;!&ndash;        if (t === 1) onJpeg(e.data); else if (t === 2 || t === 3) onVideo(e.data, t === 2); else if (t === 4) onAudio(e.data);&ndash;&gt;-->
+<!--&lt;!&ndash;      };&ndash;&gt;-->
+<!--&lt;!&ndash;      sock.onclose = ev => {&ndash;&gt;-->
+<!--&lt;!&ndash;        if (sock !== ws || !wantOpen) return;&ndash;&gt;-->
+<!--&lt;!&ndash;        if (ev.code === 1008) {&ndash;&gt;-->
+<!--&lt;!&ndash;          wantOpen = false;&ndash;&gt;-->
+<!--&lt;!&ndash;          showLogin('Wrong PIN, or too many attempts. Wait a minute and try again.');&ndash;&gt;-->
+<!--&lt;!&ndash;          return;&ndash;&gt;-->
+<!--&lt;!&ndash;        }&ndash;&gt;-->
+<!--&lt;!&ndash;        setStatus('reconnecting\u2026', 'warn');&ndash;&gt;-->
+<!--&lt;!&ndash;        retry = setTimeout(connect, 1000);&ndash;&gt;-->
+<!--&lt;!&ndash;      };&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    function switchToJpeg() {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (mode === 'jpeg') return;&ndash;&gt;-->
+<!--&lt;!&ndash;      mode = 'jpeg';&ndash;&gt;-->
+<!--&lt;!&ndash;      if (ws) ws.close();   // onclose -> reconnect as JPEG&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    function onText(s) {&ndash;&gt;-->
+<!--&lt;!&ndash;      let m; try { m = JSON.parse(s); } catch (_) { return; }&ndash;&gt;-->
+<!--&lt;!&ndash;      if (m.t === 'ping') { rtt = Math.round(performance.now() - m.ts); }&ndash;&gt;-->
+<!--&lt;!&ndash;      else if (m.t === 'nocodec') { switchToJpeg(); }&ndash;&gt;-->
+<!--&lt;!&ndash;      else if (m.t === 'audio') { phoneAudio = !!m.on; updateSnd(); }&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+
+<!--&lt;!&ndash;    function start() {&ndash;&gt;-->
+<!--&lt;!&ndash;      pin = $('pin').value.trim();&ndash;&gt;-->
+<!--&lt;!&ndash;      if (!pin) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      wantOpen = true;&ndash;&gt;-->
+<!--&lt;!&ndash;      $('login').style.display = 'none';&ndash;&gt;-->
+<!--&lt;!&ndash;      $('app').style.display = 'block';&ndash;&gt;-->
+<!--&lt;!&ndash;      setStatus('connecting\u2026');&ndash;&gt;-->
+<!--&lt;!&ndash;      if (mode === 'jpeg') showTip();&ndash;&gt;-->
+<!--&lt;!&ndash;      initAudio();&ndash;&gt;-->
+<!--&lt;!&ndash;      connect();&ndash;&gt;-->
+<!--&lt;!&ndash;      focusKb();&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    $('go').onclick = start;&ndash;&gt;-->
+<!--&lt;!&ndash;    $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') start(); });&ndash;&gt;-->
+<!--&lt;!&ndash;    $('bye').onclick = () => { wantOpen = false; if (ws) ws.close(); showLogin(''); };&ndash;&gt;-->
+
+<!--&lt;!&ndash;    function showTip() {&ndash;&gt;-->
+<!--&lt;!&ndash;      const t = $('tip');&ndash;&gt;-->
+<!--&lt;!&ndash;      t.innerHTML = '<button onclick="this.parentNode.style.display=\'none\'">OK</button>' +&ndash;&gt;-->
+<!--&lt;!&ndash;        '<b>Running in compatibility (JPEG) mode.</b> For smooth, low-latency H.264, Chrome/Edge must treat this address as secure: ' +&ndash;&gt;-->
+<!--&lt;!&ndash;        'open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>' + location.origin +&ndash;&gt;-->
+<!--&lt;!&ndash;        '</code>, set Enabled, relaunch, and reconnect. Or run <code>adb forward tcp:8080 tcp:8080</code> and open <code>http://localhost:8080</code>.';&ndash;&gt;-->
+<!--&lt;!&ndash;      t.style.display = 'block';&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; video &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;-->
+<!--&lt;!&ndash;    let latest = null;               // newest decoded picture (VideoFrame or ImageBitmap); older ones are dropped&ndash;&gt;-->
+<!--&lt;!&ndash;    const setLatest = f => { if (latest && latest.close) latest.close(); latest = f; };&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // JPEG (fallback)&ndash;&gt;-->
+<!--&lt;!&ndash;    let decoding = false, pending = null;&ndash;&gt;-->
+<!--&lt;!&ndash;    function onJpeg(buf) {&ndash;&gt;-->
+<!--&lt;!&ndash;      pending = buf;&ndash;&gt;-->
+<!--&lt;!&ndash;      if (!decoding) drainJpeg();&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    async function drainJpeg() {&ndash;&gt;-->
+<!--&lt;!&ndash;      decoding = true;&ndash;&gt;-->
+<!--&lt;!&ndash;      while (pending) {&ndash;&gt;-->
+<!--&lt;!&ndash;        const b = pending; pending = null;&ndash;&gt;-->
+<!--&lt;!&ndash;        try { setLatest(await createImageBitmap(new Blob([new Uint8Array(b, 1)], { type: 'image/jpeg' }))); } catch (_) {}&ndash;&gt;-->
+<!--&lt;!&ndash;      }&ndash;&gt;-->
+<!--&lt;!&ndash;      decoding = false;&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // H.264 via WebCodecs. Frames are Annex B; keyframes carry SPS/PPS in front.&ndash;&gt;-->
+<!--&lt;!&ndash;    let dec = null, spsId = '', needKey = true, ts = 0, lastReq = 0, gotFrame = false, errors = 0;&ndash;&gt;-->
+<!--&lt;!&ndash;    function reqKey() {&ndash;&gt;-->
+<!--&lt;!&ndash;      const n = performance.now();&ndash;&gt;-->
+<!--&lt;!&ndash;      if (n - lastReq > 300) { lastReq = n; send({ t: 'keyframe' }); }&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    function resetVideo() {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) {} }&ndash;&gt;-->
+<!--&lt;!&ndash;      dec = null; spsId = ''; needKey = true; pending = null;&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    function parseSps(u) {&ndash;&gt;-->
+<!--&lt;!&ndash;      for (let i = 0; i + 8 < u.length; i++) {&ndash;&gt;-->
+<!--&lt;!&ndash;        if (u[i] === 0 && u[i + 1] === 0 && (u[i + 2] === 1 || (u[i + 2] === 0 && u[i + 3] === 1))) {&ndash;&gt;-->
+<!--&lt;!&ndash;          const n = i + (u[i + 2] === 1 ? 3 : 4);&ndash;&gt;-->
+<!--&lt;!&ndash;          if ((u[n] & 0x1f) === 7) {&ndash;&gt;-->
+<!--&lt;!&ndash;            const h = b => b.toString(16).padStart(2, '0');&ndash;&gt;-->
+<!--&lt;!&ndash;            return { codec: 'avc1.' + h(u[n + 1]) + h(u[n + 2]) + h(u[n + 3]), id: Array.from(u.subarray(n, n + 12)).join(',') };&ndash;&gt;-->
+<!--&lt;!&ndash;          }&ndash;&gt;-->
+<!--&lt;!&ndash;          i = n;&ndash;&gt;-->
+<!--&lt;!&ndash;        }&ndash;&gt;-->
+<!--&lt;!&ndash;      }&ndash;&gt;-->
+<!--&lt;!&ndash;      return null;&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    function initDecoder(codec) {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) {} }&ndash;&gt;-->
+<!--&lt;!&ndash;      gotFrame = false;&ndash;&gt;-->
+<!--&lt;!&ndash;      dec = new VideoDecoder({&ndash;&gt;-->
+<!--&lt;!&ndash;        output: f => { gotFrame = true; errors = 0; setLatest(f); },&ndash;&gt;-->
+<!--&lt;!&ndash;        error: () => {&ndash;&gt;-->
+<!--&lt;!&ndash;          dec = null; spsId = ''; needKey = true;&ndash;&gt;-->
+<!--&lt;!&ndash;          if (!gotFrame && ++errors >= 2) switchToJpeg(); else reqKey();&ndash;&gt;-->
+<!--&lt;!&ndash;        }&ndash;&gt;-->
+<!--&lt;!&ndash;      });&ndash;&gt;-->
+<!--&lt;!&ndash;      dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware', avc: { format: 'annexb' } });&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    function onVideo(buf, key) {&ndash;&gt;-->
+<!--&lt;!&ndash;      const u = new Uint8Array(buf, 1);&ndash;&gt;-->
+<!--&lt;!&ndash;      if (key) {&ndash;&gt;-->
+<!--&lt;!&ndash;        const s = parseSps(u);&ndash;&gt;-->
+<!--&lt;!&ndash;        if (!s) return;&ndash;&gt;-->
+<!--&lt;!&ndash;        if (!dec || dec.state === 'closed' || s.id !== spsId) {&ndash;&gt;-->
+<!--&lt;!&ndash;          try { initDecoder(s.codec); spsId = s.id; } catch (_) { switchToJpeg(); return; }&ndash;&gt;-->
+<!--&lt;!&ndash;        }&ndash;&gt;-->
+<!--&lt;!&ndash;        needKey = false;&ndash;&gt;-->
+<!--&lt;!&ndash;      } else if (needKey || !dec) { reqKey(); return; }&ndash;&gt;-->
+<!--&lt;!&ndash;      if (!key && dec.decodeQueueSize > 6) { needKey = true; reqKey(); return; } // fell behind: resync on next keyframe&ndash;&gt;-->
+<!--&lt;!&ndash;      try {&ndash;&gt;-->
+<!--&lt;!&ndash;        dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: (ts++) * 16667, data: u }));&ndash;&gt;-->
+<!--&lt;!&ndash;      } catch (_) { needKey = true; reqKey(); }&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // Draw at display rate, always the newest picture.&ndash;&gt;-->
+<!--&lt;!&ndash;    function render() {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (latest) {&ndash;&gt;-->
+<!--&lt;!&ndash;        const f = latest; latest = null;&ndash;&gt;-->
+<!--&lt;!&ndash;        const w = f.displayWidth || f.width, h = f.displayHeight || f.height;&ndash;&gt;-->
+<!--&lt;!&ndash;        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }&ndash;&gt;-->
+<!--&lt;!&ndash;        ctx.drawImage(f, 0, 0);&ndash;&gt;-->
+<!--&lt;!&ndash;        if (f.close) f.close();&ndash;&gt;-->
+<!--&lt;!&ndash;        frames++;&ndash;&gt;-->
+<!--&lt;!&ndash;      }&ndash;&gt;-->
+<!--&lt;!&ndash;      requestAnimationFrame(render);&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    requestAnimationFrame(render);&ndash;&gt;-->
+<!--&lt;!&ndash;    setInterval(() => { $('stats').textContent = frames + ' fps' + (rtt ? ' \u00b7 ' + rtt + ' ms' : ''); frames = 0; }, 1000);&ndash;&gt;-->
+<!--&lt;!&ndash;    setInterval(() => send({ t: 'ping', ts: performance.now() }), 2000);&ndash;&gt;-->
+
+
+<!--&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; audio &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;-->
+<!--&lt;!&ndash;    let actx = null, gain = null, nextT = 0, soundOn = true, phoneAudio = true;&ndash;&gt;-->
+<!--&lt;!&ndash;    function initAudio() {&ndash;&gt;-->
+<!--&lt;!&ndash;      try {&ndash;&gt;-->
+<!--&lt;!&ndash;        if (!actx) {&ndash;&gt;-->
+<!--&lt;!&ndash;          const AC = window.AudioContext || window.webkitAudioContext;&ndash;&gt;-->
+<!--&lt;!&ndash;          actx = new AC({ sampleRate: 48000, latencyHint: 'interactive' });&ndash;&gt;-->
+<!--&lt;!&ndash;          gain = actx.createGain();&ndash;&gt;-->
+<!--&lt;!&ndash;          gain.connect(actx.destination);&ndash;&gt;-->
+<!--&lt;!&ndash;        }&ndash;&gt;-->
+<!--&lt;!&ndash;        if (actx.state === 'suspended') actx.resume();&ndash;&gt;-->
+<!--&lt;!&ndash;      } catch (_) { actx = null; }&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    function updateSnd() {&ndash;&gt;-->
+<!--&lt;!&ndash;      $('snd').textContent = !phoneAudio ? 'Sound: unavailable' : soundOn ? 'Sound: On' : 'Sound: Off';&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+<!--&lt;!&ndash;    $('snd').onclick = () => {&ndash;&gt;-->
+<!--&lt;!&ndash;      initAudio();&ndash;&gt;-->
+<!--&lt;!&ndash;      soundOn = !soundOn;&ndash;&gt;-->
+<!--&lt;!&ndash;      if (gain) gain.gain.value = soundOn ? 1 : 0;&ndash;&gt;-->
+<!--&lt;!&ndash;      updateSnd(); focusKb();&ndash;&gt;-->
+<!--&lt;!&ndash;    };&ndash;&gt;-->
+<!--&lt;!&ndash;    document.addEventListener('pointerdown', () => { if (actx && actx.state === 'suspended') actx.resume(); });&ndash;&gt;-->
+<!--&lt;!&ndash;    function onAudio(buf) {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (!actx || actx.state !== 'running' || !soundOn) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      const pcm = new Int16Array(buf.slice(1));          // copy: the 1-byte header makes the original misaligned&ndash;&gt;-->
+<!--&lt;!&ndash;      const n = pcm.length >> 1;&ndash;&gt;-->
+<!--&lt;!&ndash;      if (!n) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      const ab = actx.createBuffer(2, n, 48000), l = ab.getChannelData(0), r = ab.getChannelData(1);&ndash;&gt;-->
+<!--&lt;!&ndash;      for (let i = 0; i < n; i++) { l[i] = pcm[2 * i] / 32768; r[i] = pcm[2 * i + 1] / 32768; }&ndash;&gt;-->
+<!--&lt;!&ndash;      const now = actx.currentTime;&ndash;&gt;-->
+<!--&lt;!&ndash;      if (nextT < now + 0.02) nextT = now + 0.06;        // underrun: rebuffer ~60 ms&ndash;&gt;-->
+<!--&lt;!&ndash;      if (nextT > now + 0.25) return;                    // backlog: drop to keep sound in sync with video&ndash;&gt;-->
+<!--&lt;!&ndash;      const src = actx.createBufferSource();&ndash;&gt;-->
+<!--&lt;!&ndash;      src.buffer = ab; src.connect(gain); src.start(nextT);&ndash;&gt;-->
+<!--&lt;!&ndash;      nextT += ab.duration;&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; fit modes + fullscreen &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;-->
+<!--&lt;!&ndash;    const fits = [['contain', 'Fit'], ['cover', 'Fill (crop)'], ['fill', 'Stretch']];&ndash;&gt;-->
+<!--&lt;!&ndash;    let fitIdx = 0;&ndash;&gt;-->
+<!--&lt;!&ndash;    $('fit').onclick = () => {&ndash;&gt;-->
+<!--&lt;!&ndash;      fitIdx = (fitIdx + 1) % fits.length;&ndash;&gt;-->
+<!--&lt;!&ndash;      canvas.style.objectFit = fits[fitIdx][0];&ndash;&gt;-->
+<!--&lt;!&ndash;      $('fit').textContent = 'View: ' + fits[fitIdx][1];&ndash;&gt;-->
+<!--&lt;!&ndash;      focusKb();&ndash;&gt;-->
+<!--&lt;!&ndash;    };&ndash;&gt;-->
+<!--&lt;!&ndash;    $('fs').onclick = async () => {&ndash;&gt;-->
+<!--&lt;!&ndash;      try {&ndash;&gt;-->
+<!--&lt;!&ndash;        if (document.fullscreenElement) { await document.exitFullscreen(); return; }&ndash;&gt;-->
+<!--&lt;!&ndash;        await $('app').requestFullscreen({ navigationUI: 'hide' });&ndash;&gt;-->
+<!--&lt;!&ndash;        try { await screen.orientation.lock('landscape'); } catch (_) {}&ndash;&gt;-->
+<!--&lt;!&ndash;      } catch (_) {}&ndash;&gt;-->
+<!--&lt;!&ndash;    };&ndash;&gt;-->
+<!--&lt;!&ndash;    document.addEventListener('fullscreenchange', () => {&ndash;&gt;-->
+<!--&lt;!&ndash;      $('app').classList.toggle('fs', !!document.fullscreenElement);&ndash;&gt;-->
+<!--&lt;!&ndash;      focusKb();&ndash;&gt;-->
+<!--&lt;!&ndash;    });&ndash;&gt;-->
+<!--&lt;!&ndash;    let barTimer = null;&ndash;&gt;-->
+<!--&lt;!&ndash;    document.addEventListener('mousemove', e => {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (e.clientY < 8) {&ndash;&gt;-->
+<!--&lt;!&ndash;        $('app').classList.add('showbar');&ndash;&gt;-->
+<!--&lt;!&ndash;        clearTimeout(barTimer);&ndash;&gt;-->
+<!--&lt;!&ndash;        barTimer = setTimeout(() => $('app').classList.remove('showbar'), 2500);&ndash;&gt;-->
+<!--&lt;!&ndash;      }&ndash;&gt;-->
+<!--&lt;!&ndash;    });&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // Where the phone picture actually sits inside the canvas element (depends on the fit mode).&ndash;&gt;-->
+<!--&lt;!&ndash;    function contentRect() {&ndash;&gt;-->
+<!--&lt;!&ndash;      const r = canvas.getBoundingClientRect(), mode = fits[fitIdx][0];&ndash;&gt;-->
+<!--&lt;!&ndash;      if (mode === 'fill') return r;&ndash;&gt;-->
+<!--&lt;!&ndash;      const k = (mode === 'cover' ? Math.max : Math.min)(r.width / canvas.width, r.height / canvas.height);&ndash;&gt;-->
+<!--&lt;!&ndash;      const w = canvas.width * k, h = canvas.height * k;&ndash;&gt;-->
+<!--&lt;!&ndash;      return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };&ndash;&gt;-->
+<!--&lt;!&ndash;    }&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; input &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;-->
+<!--&lt;!&ndash;    const clamp = v => Math.min(1, Math.max(0, v));&ndash;&gt;-->
+<!--&lt;!&ndash;    const norm = e => {&ndash;&gt;-->
+<!--&lt;!&ndash;      const r = contentRect();&ndash;&gt;-->
+<!--&lt;!&ndash;      return [clamp((e.clientX - r.left) / r.width), clamp((e.clientY - r.top) / r.height)];&ndash;&gt;-->
+<!--&lt;!&ndash;    };&ndash;&gt;-->
+<!--&lt;!&ndash;    const thin = pts => {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (pts.length <= 120) return pts;&ndash;&gt;-->
+<!--&lt;!&ndash;      const step = Math.ceil(pts.length / 120), out = [];&ndash;&gt;-->
+<!--&lt;!&ndash;      for (let i = 0; i < pts.length; i += step) out.push(pts[i]);&ndash;&gt;-->
+<!--&lt;!&ndash;      out.push(pts[pts.length - 1]);&ndash;&gt;-->
+<!--&lt;!&ndash;      return out;&ndash;&gt;-->
+<!--&lt;!&ndash;    };&ndash;&gt;-->
+
+<!--&lt;!&ndash;    let stroke = null;&ndash;&gt;-->
+<!--&lt;!&ndash;    canvas.addEventListener('pointerdown', e => {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (e.pointerType === 'mouse' && e.button !== 0) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      focusKb();&ndash;&gt;-->
+<!--&lt;!&ndash;      canvas.setPointerCapture(e.pointerId);&ndash;&gt;-->
+<!--&lt;!&ndash;      const [x, y] = norm(e);&ndash;&gt;-->
+<!--&lt;!&ndash;      stroke = { t0: performance.now(), pts: [[x, y, 0]] };&ndash;&gt;-->
+<!--&lt;!&ndash;      e.preventDefault();&ndash;&gt;-->
+<!--&lt;!&ndash;    });&ndash;&gt;-->
+<!--&lt;!&ndash;    canvas.addEventListener('pointermove', e => {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (!stroke) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      const t = Math.round(performance.now() - stroke.t0);&ndash;&gt;-->
+<!--&lt;!&ndash;      if (t - stroke.pts[stroke.pts.length - 1][2] < 16) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      const [x, y] = norm(e);&ndash;&gt;-->
+<!--&lt;!&ndash;      stroke.pts.push([x, y, t]);&ndash;&gt;-->
+<!--&lt;!&ndash;    });&ndash;&gt;-->
+<!--&lt;!&ndash;    canvas.addEventListener('pointerup', e => {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (!stroke) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      const [x, y] = norm(e);&ndash;&gt;-->
+<!--&lt;!&ndash;      stroke.pts.push([x, y, Math.round(performance.now() - stroke.t0)]);&ndash;&gt;-->
+<!--&lt;!&ndash;      send({ t: 'gesture', pts: thin(stroke.pts) });&ndash;&gt;-->
+<!--&lt;!&ndash;      stroke = null;&ndash;&gt;-->
+<!--&lt;!&ndash;    });&ndash;&gt;-->
+<!--&lt;!&ndash;    canvas.addEventListener('pointercancel', () => { stroke = null; });&ndash;&gt;-->
+<!--&lt;!&ndash;    canvas.addEventListener('contextmenu', e => { e.preventDefault(); send({ t: 'nav', a: 'back' }); });&ndash;&gt;-->
+
+<!--&lt;!&ndash;    let lastWheel = 0;&ndash;&gt;-->
+<!--&lt;!&ndash;    canvas.addEventListener('wheel', e => {&ndash;&gt;-->
+<!--&lt;!&ndash;      e.preventDefault();&ndash;&gt;-->
+<!--&lt;!&ndash;      const now = performance.now();&ndash;&gt;-->
+<!--&lt;!&ndash;      if (now - lastWheel < 180) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      lastWheel = now;&ndash;&gt;-->
+<!--&lt;!&ndash;      const [x, y] = norm(e);&ndash;&gt;-->
+<!--&lt;!&ndash;      send({ t: 'scroll', x, y, dy: e.deltaY });&ndash;&gt;-->
+<!--&lt;!&ndash;    }, { passive: false });&ndash;&gt;-->
+
+<!--&lt;!&ndash;    // Keyboard: a hidden <textarea> keeps focus, so ordinary typing, IME / other-language input, emoji and Ctrl+V all arrive&ndash;&gt;-->
+<!--&lt;!&ndash;    // as 'input' events. Characters are batched for 40 ms so fast typing doesn't race the phone's text field.&ndash;&gt;-->
+<!--&lt;!&ndash;    let buf = '', timer = null;&ndash;&gt;-->
+<!--&lt;!&ndash;    const flush = () => { if (buf) { send({ t: 'text', s: buf }); buf = ''; } timer = null; };&ndash;&gt;-->
+<!--&lt;!&ndash;    const queueText = s => { buf += s; if (!timer) timer = setTimeout(flush, 40); };&ndash;&gt;-->
+<!--&lt;!&ndash;    const takeKb = () => { if (kb.value) queueText(kb.value); kb.value = ''; };&ndash;&gt;-->
+<!--&lt;!&ndash;    kb.addEventListener('input', e => { if (!e.isComposing) takeKb(); });&ndash;&gt;-->
+<!--&lt;!&ndash;    kb.addEventListener('compositionend', takeKb);&ndash;&gt;-->
+<!--&lt;!&ndash;    kb.addEventListener('keydown', e => {&ndash;&gt;-->
+<!--&lt;!&ndash;      if (e.isComposing) return;&ndash;&gt;-->
+<!--&lt;!&ndash;      if (e.key === 'Backspace' || e.key === 'Enter') { takeKb(); flush(); send({ t: 'key', k: e.key }); e.preventDefault(); }&ndash;&gt;-->
+<!--&lt;!&ndash;      else if (e.key === 'Escape') { send({ t: 'nav', a: 'back' }); e.preventDefault(); }&ndash;&gt;-->
+<!--&lt;!&ndash;    });&ndash;&gt;-->
+<!--&lt;!&ndash;    // Clicking anywhere in the window (except the toolbar) keeps typing aimed at the phone.&ndash;&gt;-->
+<!--&lt;!&ndash;    $('stage').addEventListener('pointerup', focusKb);&ndash;&gt;-->
+
+<!--&lt;!&ndash;    document.querySelectorAll('[data-nav]').forEach(b => {&ndash;&gt;-->
+<!--&lt;!&ndash;      b.onclick = () => { send({ t: 'nav', a: b.dataset.nav }); focusKb(); };&ndash;&gt;-->
+<!--&lt;!&ndash;    });&ndash;&gt;-->
+<!--&lt;!&ndash;  })();&ndash;&gt;-->
+<!--&lt;!&ndash;</script>&ndash;&gt;-->
+<!--&lt;!&ndash;</body>&ndash;&gt;-->
+<!--&lt;!&ndash;</html>&ndash;&gt;-->
+
+
+<!--&lt;!&ndash;&lt;!&ndash;<!doctype html>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;<html lang="en">&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;<head>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <meta charset="utf-8">&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <meta name="viewport" content="width=device-width, initial-scale=1">&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <title>Phone Mirror</title>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <style>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    :root { color-scheme: dark; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    * { box-sizing: border-box; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    html, body { margin: 0; height: 100%; background: #000; color: #e6e8ec; font: 14px system-ui, sans-serif; overflow: hidden; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    button { background: #23252c; color: inherit; border: 1px solid #343741; border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    button:hover { background: #2d3039; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #login { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: #0e0f12; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #login input { width: 180px; padding: 10px; font-size: 22px; letter-spacing: 6px; text-align: center; background: #17181d; color: inherit; border: 1px solid #343741; border-radius: 8px; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #err { color: #ff8a80; min-height: 1.2em; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #app { display: none; position: fixed; inset: 0; background: #000; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #bar { position: absolute; top: 0; left: 0; right: 0; height: 48px; z-index: 5; display: flex; gap: 8px; align-items: center;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;           padding: 0 12px; background: #17181d; border-bottom: 1px solid #2a2c33; transition: transform .2s; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #bar .sp { flex: 1; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #stage { position: absolute; inset: 48px 0 0 0; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    canvas { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; touch-action: none; outline: none; cursor: crosshair; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    /* Fullscreen: the picture takes the whole screen; the toolbar slides in when the mouse touches the top edge. */&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #app.fs #stage { inset: 0; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #app.fs #bar { transform: translateY(-100%); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #app.fs.showbar #bar, #app.fs #bar:hover { transform: none; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #status.ok { color: #7ee787; } #status.warn { color: #f2cc60; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #tip { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 6; max-width: 640px; display: none;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;           background: #2b2410; border: 1px solid #6b5a1e; color: #f2e3a0; padding: 10px 14px; border-radius: 10px; font-size: 13px; line-height: 1.45; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #tip code { background: #000a; padding: 1px 5px; border-radius: 4px; user-select: all; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    #tip button { float: right; margin-left: 10px; padding: 2px 8px; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  </style>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;</head>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;<body>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;<div id="login">&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <h2>Phone Mirror</h2>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <div>Enter the PIN shown on your phone</div>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <input id="pin" inputmode="numeric" maxlength="6" autocomplete="off" autofocus>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <button id="go">Connect</button>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <div id="err"></div>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;</div>&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;<div id="app">&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <div id="bar">&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <button data-nav="back">&#9664; Back</button>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <button data-nav="home">&#9679; Home</button>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <button data-nav="recents">&#9632; Recents</button>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <button data-nav="notifications">Notifications</button>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <span class="sp"></span>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <span id="status">connecting&hellip;</span>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <span id="stats"></span>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <button id="fit" title="How the phone picture fills the window">View: Fit</button>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <button id="fs">Fullscreen</button>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    <button id="bye">Disconnect</button>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  </div>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <div id="stage"><canvas id="screen" tabindex="0" width="360" height="800"></canvas></div>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  <div id="tip"></div>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;</div>&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;<script>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  (() => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const $ = id => document.getElementById(id);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const canvas = $('screen');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    let ws = null, retry = null, pin = '', wantOpen = false, frames = 0, rtt = 0;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    // H.264 needs WebCodecs, which browsers only expose on https:// or localhost. Otherwise use JPEG.&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    let mode = (typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined') ? 'h264' : 'jpeg';&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; connection &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function showLogin(msg) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      $('app').style.display = 'none';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      $('login').style.display = 'flex';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      $('err').textContent = msg || '';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      $('pin').focus();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function setStatus(text, cls) { $('status').textContent = text; $('status').className = cls || ''; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    function connect() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      clearTimeout(retry);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      resetVideo();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const scheme = location.protocol === 'https:' ? 'wss' : 'ws';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const sock = new WebSocket(`${scheme}://${location.host}/ws?pin=${encodeURIComponent(pin)}&codec=${mode}`);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      ws = sock;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      sock.binaryType = 'arraybuffer';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      sock.onopen = () => setStatus(mode === 'h264' ? 'connected (H.264)' : 'connected (JPEG)', 'ok');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      sock.onmessage = e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (typeof e.data === 'string') return onText(e.data);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        const t = new Uint8Array(e.data, 0, 1)[0];&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (t === 1) onJpeg(e.data); else if (t === 2 || t === 3) onVideo(e.data, t === 2);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      sock.onclose = ev => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (sock !== ws || !wantOpen) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (ev.code === 1008) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          wantOpen = false;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          showLogin('Wrong PIN, or too many attempts. Wait a minute and try again.');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        setStatus('reconnecting\u2026', 'warn');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        retry = setTimeout(connect, 1000);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function switchToJpeg() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (mode === 'jpeg') return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      mode = 'jpeg';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (ws) ws.close();   // onclose -> reconnect as JPEG&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function onText(s) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      let m; try { m = JSON.parse(s); } catch (_) { return; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (m.t === 'ping') { rtt = Math.round(performance.now() - m.ts); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      else if (m.t === 'nocodec') { switchToJpeg(); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    function start() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      pin = $('pin').value.trim();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (!pin) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      wantOpen = true;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      $('login').style.display = 'none';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      $('app').style.display = 'block';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      setStatus('connecting\u2026');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (mode === 'jpeg') showTip();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      connect();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      canvas.focus();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    $('go').onclick = start;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') start(); });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    $('bye').onclick = () => { wantOpen = false; if (ws) ws.close(); showLogin(''); };&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    function showTip() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const t = $('tip');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      t.innerHTML = '<button onclick="this.parentNode.style.display=\'none\'">OK</button>' +&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        '<b>Running in compatibility (JPEG) mode.</b> For smooth, low-latency H.264, Chrome/Edge must treat this address as secure: ' +&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        'open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>' + location.origin +&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        '</code>, set Enabled, relaunch, and reconnect. Or run <code>adb forward tcp:8080 tcp:8080</code> and open <code>http://localhost:8080</code>.';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      t.style.display = 'block';&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; video &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    let latest = null;               // newest decoded picture (VideoFrame or ImageBitmap); older ones are dropped&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const setLatest = f => { if (latest && latest.close) latest.close(); latest = f; };&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    // JPEG (fallback)&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    let decoding = false, pending = null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function onJpeg(buf) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      pending = buf;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (!decoding) drainJpeg();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    async function drainJpeg() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      decoding = true;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      while (pending) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        const b = pending; pending = null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        try { setLatest(await createImageBitmap(new Blob([new Uint8Array(b, 1)], { type: 'image/jpeg' }))); } catch (_) {}&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      decoding = false;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    // H.264 via WebCodecs. Frames are Annex B; keyframes carry SPS/PPS in front.&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    let dec = null, spsId = '', needKey = true, ts = 0, lastReq = 0, gotFrame = false, errors = 0;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function reqKey() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const n = performance.now();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (n - lastReq > 300) { lastReq = n; send({ t: 'keyframe' }); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function resetVideo() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) {} }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      dec = null; spsId = ''; needKey = true; pending = null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function parseSps(u) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      for (let i = 0; i + 8 < u.length; i++) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (u[i] === 0 && u[i + 1] === 0 && (u[i + 2] === 1 || (u[i + 2] === 0 && u[i + 3] === 1))) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          const n = i + (u[i + 2] === 1 ? 3 : 4);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          if ((u[n] & 0x1f) === 7) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;            const h = b => b.toString(16).padStart(2, '0');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;            return { codec: 'avc1.' + h(u[n + 1]) + h(u[n + 2]) + h(u[n + 3]), id: Array.from(u.subarray(n, n + 12)).join(',') };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          i = n;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      return null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function initDecoder(codec) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) {} }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      gotFrame = false;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      dec = new VideoDecoder({&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        output: f => { gotFrame = true; errors = 0; setLatest(f); },&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        error: () => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          dec = null; spsId = ''; needKey = true;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          if (!gotFrame && ++errors >= 2) switchToJpeg(); else reqKey();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware', avc: { format: 'annexb' } });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function onVideo(buf, key) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const u = new Uint8Array(buf, 1);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (key) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        const s = parseSps(u);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (!s) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (!dec || dec.state === 'closed' || s.id !== spsId) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;          try { initDecoder(s.codec); spsId = s.id; } catch (_) { switchToJpeg(); return; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        needKey = false;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      } else if (needKey || !dec) { reqKey(); return; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (!key && dec.decodeQueueSize > 6) { needKey = true; reqKey(); return; } // fell behind: resync on next keyframe&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      try {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: (ts++) * 16667, data: u }));&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      } catch (_) { needKey = true; reqKey(); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    // Draw at display rate, always the newest picture.&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function render() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (latest) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        const f = latest; latest = null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        const w = f.displayWidth || f.width, h = f.displayHeight || f.height;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        ctx.drawImage(f, 0, 0);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (f.close) f.close();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        frames++;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      requestAnimationFrame(render);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    requestAnimationFrame(render);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    setInterval(() => { $('stats').textContent = frames + ' fps' + (rtt ? ' \u00b7 ' + rtt + ' ms' : ''); frames = 0; }, 1000);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    setInterval(() => send({ t: 'ping', ts: performance.now() }), 2000);&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; fit modes + fullscreen &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const fits = [['contain', 'Fit'], ['cover', 'Fill (crop)'], ['fill', 'Stretch']];&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    let fitIdx = 0;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    $('fit').onclick = () => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      fitIdx = (fitIdx + 1) % fits.length;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      canvas.style.objectFit = fits[fitIdx][0];&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      $('fit').textContent = 'View: ' + fits[fitIdx][1];&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      canvas.focus();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    $('fs').onclick = async () => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      try {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        if (document.fullscreenElement) { await document.exitFullscreen(); return; }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        await $('app').requestFullscreen({ navigationUI: 'hide' });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        try { await screen.orientation.lock('landscape'); } catch (_) {}&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      } catch (_) {}&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    document.addEventListener('fullscreenchange', () => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      $('app').classList.toggle('fs', !!document.fullscreenElement);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      canvas.focus();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    let barTimer = null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    document.addEventListener('mousemove', e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (e.clientY < 8) {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        $('app').classList.add('showbar');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        clearTimeout(barTimer);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;        barTimer = setTimeout(() => $('app').classList.remove('showbar'), 2500);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    });&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    // Where the phone picture actually sits inside the canvas element (depends on the fit mode).&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    function contentRect() {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const r = canvas.getBoundingClientRect(), mode = fits[fitIdx][0];&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (mode === 'fill') return r;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const k = (mode === 'cover' ? Math.max : Math.min)(r.width / canvas.width, r.height / canvas.height);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const w = canvas.width * k, h = canvas.height * k;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; input &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const clamp = v => Math.min(1, Math.max(0, v));&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const norm = e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const r = contentRect();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      return [clamp((e.clientX - r.left) / r.width), clamp((e.clientY - r.top) / r.height)];&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const thin = pts => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (pts.length <= 120) return pts;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const step = Math.ceil(pts.length / 120), out = [];&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      for (let i = 0; i < pts.length; i += step) out.push(pts[i]);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      out.push(pts[pts.length - 1]);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      return out;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    };&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    let stroke = null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    canvas.addEventListener('pointerdown', e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (e.pointerType === 'mouse' && e.button !== 0) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      canvas.focus();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      canvas.setPointerCapture(e.pointerId);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const [x, y] = norm(e);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      stroke = { t0: performance.now(), pts: [[x, y, 0]] };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      e.preventDefault();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    canvas.addEventListener('pointermove', e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (!stroke) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const t = Math.round(performance.now() - stroke.t0);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (t - stroke.pts[stroke.pts.length - 1][2] < 16) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const [x, y] = norm(e);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      stroke.pts.push([x, y, t]);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    canvas.addEventListener('pointerup', e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (!stroke) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const [x, y] = norm(e);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      stroke.pts.push([x, y, Math.round(performance.now() - stroke.t0)]);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      send({ t: 'gesture', pts: thin(stroke.pts) });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      stroke = null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    canvas.addEventListener('pointercancel', () => { stroke = null; });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    canvas.addEventListener('contextmenu', e => { e.preventDefault(); send({ t: 'nav', a: 'back' }); });&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    let lastWheel = 0;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    canvas.addEventListener('wheel', e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      e.preventDefault();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const now = performance.now();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (now - lastWheel < 180) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      lastWheel = now;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const [x, y] = norm(e);&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      send({ t: 'scroll', x, y, dy: e.deltaY });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    }, { passive: false });&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    let buf = '', timer = null;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const flush = () => { if (buf) { send({ t: 'text', s: buf }); buf = ''; } timer = null; };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    const queueText = s => { buf += s; if (!timer) timer = setTimeout(flush, 40); };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    canvas.addEventListener('keydown', e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if ((e.ctrlKey || e.metaKey || e.altKey) && !e.getModifierState('AltGraph')) return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (e.key.length === 1) { queueText(e.key); e.preventDefault(); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      else if (e.key === 'Backspace' || e.key === 'Enter') { flush(); send({ t: 'key', k: e.key }); e.preventDefault(); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      else if (e.key === 'Escape') { send({ t: 'nav', a: 'back' }); e.preventDefault(); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    document.addEventListener('paste', e => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if ($('app').style.display !== 'block') return;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      const s = e.clipboardData && e.clipboardData.getData('text');&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      if (s) { flush(); send({ t: 'text', s }); }&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    });&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;    document.querySelectorAll('[data-nav]').forEach(b => {&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;      b.onclick = () => { send({ t: 'nav', a: b.dataset.nav }); canvas.focus(); };&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;    });&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;  })();&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;</script>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;</body>&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;</html>&ndash;&gt;&ndash;&gt;-->
+
+
+
+
+
+
+
+
+
+
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<!doctype html>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<html lang="en">&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<head>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<meta charset="utf-8">&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<meta name="viewport" content="width=device-width, initial-scale=1">&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<title>Phone Mirror</title>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<style>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  :root { color-scheme: dark; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  * { box-sizing: border-box; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  html, body { margin: 0; height: 100%; background: #0e0f12; color: #e6e8ec; font: 14px system-ui, sans-serif; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  button { background: #23252c; color: inherit; border: 1px solid #343741; border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  button:hover { background: #2d3039; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  #login { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  #login input { width: 180px; padding: 10px; font-size: 22px; letter-spacing: 6px; text-align: center; background: #17181d; color: inherit; border: 1px solid #343741; border-radius: 8px; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  #err { color: #ff8a80; min-height: 1.2em; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  #app { display: none; height: 100%; flex-direction: column; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  #bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; background: #17181d; border-bottom: 1px solid #2a2c33; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  #bar .sp { flex: 1; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  #status.ok { color: #7ee787; } #status.warn { color: #f2cc60; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  #stage { display: flex; justify-content: center; align-items: center; padding: 8px; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas { max-width: calc(100vw - 16px); max-height: calc(100vh - 64px); background: #000; border-radius: 12px; touch-action: none; outline: none; cursor: crosshair; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas:focus { box-shadow: 0 0 0 2px #3b82f6; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;</style>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;</head>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<body>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<div id="login">&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  <h2>Phone Mirror</h2>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  <div>Enter the PIN shown on your phone</div>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  <input id="pin" inputmode="numeric" maxlength="6" autocomplete="off" autofocus>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  <button id="go">Connect</button>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  <div id="err"></div>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;</div>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<div id="app">&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  <div id="bar">&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <button data-nav="back">&#9664; Back</button>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <button data-nav="home">&#9679; Home</button>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <button data-nav="recents">&#9632; Recents</button>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <button data-nav="notifications">Notifications</button>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <span class="sp"></span>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <span id="status">connecting&hellip;</span>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <span id="fps"></span>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <button id="fs">Fullscreen</button>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    <button id="bye">Disconnect</button>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  </div>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  <div id="stage"><canvas id="screen" tabindex="0" width="360" height="800"></canvas></div>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;</div>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;<script>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;(() => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  const $ = id => document.getElementById(id);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  const canvas = $('screen'), ctx = canvas.getContext('2d');&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  let ws = null, retry = null, pin = '', wantOpen = false, frames = 0;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; connection &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  function showLogin(msg) {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    $('app').style.display = 'none';&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    $('login').style.display = 'flex';&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    $('err').textContent = msg || '';&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    $('pin').focus();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  function setStatus(text, cls) { $('status').textContent = text; $('status').className = cls || ''; }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  function connect() {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    clearTimeout(retry);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    ws = new WebSocket(`${scheme}://${location.host}/ws?pin=${encodeURIComponent(pin)}`);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    ws.binaryType = 'arraybuffer';&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    ws.onopen = () => setStatus('connected', 'ok');&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    ws.onmessage = e => { if (e.data instanceof ArrayBuffer) onBinary(e.data); };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    ws.onclose = ev => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;      if (!wantOpen) return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;      if (ev.code === 1008) {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        wantOpen = false;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        showLogin('Wrong PIN, or too many attempts. Wait a minute and try again.');&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;      }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;      setStatus('reconnecting\u2026', 'warn');&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;      retry = setTimeout(connect, 1500);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  function start() {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    pin = $('pin').value.trim();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (!pin) return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    wantOpen = true;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    $('login').style.display = 'none';&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    $('app').style.display = 'flex';&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    setStatus('connecting\u2026');&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    connect();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    canvas.focus();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  $('go').onclick = start;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') start(); });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  $('bye').onclick = () => { wantOpen = false; if (ws) ws.close(); showLogin(''); };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  $('fs').onclick = () => document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; video: binary frame = [type byte][payload]; type 1 = JPEG &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  let decoding = false, pending = null;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  function onBinary(buf) {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (new Uint8Array(buf, 0, 1)[0] !== 1) return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    pending = buf;                       // latest frame wins; older undecoded frames are dropped&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (!decoding) drain();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  async function drain() {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    decoding = true;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    while (pending) {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;      const buf = pending; pending = null;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;      try {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        const bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 1)], { type: 'image/jpeg' }));&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;          canvas.width = bmp.width; canvas.height = bmp.height;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        ctx.drawImage(bmp, 0, 0);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        bmp.close();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;        frames++;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;      } catch (_) { /* bad frame: skip */ }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    decoding = false;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  setInterval(() => { $('fps').textContent = frames + ' fps'; frames = 0; }, 1000);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  // &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; input &#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  const clamp = v => Math.min(1, Math.max(0, v));&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  const norm = e => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const r = canvas.getBoundingClientRect();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    return [clamp((e.clientX - r.left) / r.width), clamp((e.clientY - r.top) / r.height)];&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  const thin = pts => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (pts.length <= 120) return pts;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const step = Math.ceil(pts.length / 120), out = [];&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    for (let i = 0; i < pts.length; i += step) out.push(pts[i]);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    out.push(pts[pts.length - 1]);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    return out;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  // One pointer stroke = one gesture message, sent on release (mouse drag, touchscreen drag, click all work).&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  let stroke = null;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas.addEventListener('pointerdown', e => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (e.pointerType === 'mouse' && e.button !== 0) return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    canvas.focus();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    canvas.setPointerCapture(e.pointerId);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const [x, y] = norm(e);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    stroke = { t0: performance.now(), pts: [[x, y, 0]] };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    e.preventDefault();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas.addEventListener('pointermove', e => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (!stroke) return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const t = Math.round(performance.now() - stroke.t0);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (t - stroke.pts[stroke.pts.length - 1][2] < 16) return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const [x, y] = norm(e);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    stroke.pts.push([x, y, t]);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas.addEventListener('pointerup', e => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (!stroke) return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const [x, y] = norm(e);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    stroke.pts.push([x, y, Math.round(performance.now() - stroke.t0)]);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    send({ t: 'gesture', pts: thin(stroke.pts) });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    stroke = null;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas.addEventListener('pointercancel', () => { stroke = null; });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas.addEventListener('contextmenu', e => { e.preventDefault(); send({ t: 'nav', a: 'back' }); }); // right-click = Back&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  let lastWheel = 0;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas.addEventListener('wheel', e => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    e.preventDefault();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const now = performance.now();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (now - lastWheel < 180) return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    lastWheel = now;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const [x, y] = norm(e);&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    send({ t: 'scroll', x, y, dy: e.deltaY });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  }, { passive: false });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  // Keyboard: printable characters are batched for 40 ms so fast typing doesn't race the phone's text field.&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  let buf = '', timer = null;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  const flush = () => { if (buf) { send({ t: 'text', s: buf }); buf = ''; } timer = null; };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  const queueText = s => { buf += s; if (!timer) timer = setTimeout(flush, 40); };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  canvas.addEventListener('keydown', e => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if ((e.ctrlKey || e.metaKey || e.altKey) && !e.getModifierState('AltGraph')) return; // let Ctrl+V reach the paste handler&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (e.key.length === 1) { queueText(e.key); e.preventDefault(); }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    else if (e.key === 'Backspace' || e.key === 'Enter') { flush(); send({ t: 'key', k: e.key }); e.preventDefault(); }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    else if (e.key === 'Escape') { send({ t: 'nav', a: 'back' }); e.preventDefault(); }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  document.addEventListener('paste', e => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if ($('app').style.display !== 'flex') return;&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    const s = e.clipboardData && e.clipboardData.getData('text');&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    if (s) { flush(); send({ t: 'text', s }); }&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  document.querySelectorAll('[data-nav]').forEach(b => {&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;    b.onclick = () => { send({ t: 'nav', a: b.dataset.nav }); canvas.focus(); };&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;  });&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;})();&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;</script>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;</body>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->
+<!--&lt;!&ndash;&lt;!&ndash;&lt;!&ndash;</html>&ndash;&gt;&ndash;&gt;&ndash;&gt;-->

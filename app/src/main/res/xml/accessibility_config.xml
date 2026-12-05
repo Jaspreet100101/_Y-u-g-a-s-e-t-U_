@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/a11y_desc"
+    android:notificationTimeout="100" />
+
+
+
+
+<!--<?xml version="1.0" encoding="utf-8"?>-->
+<!--<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"-->
+<!--    android:accessibilityFeedbackType="feedbackGeneric"-->
+<!--    android:accessibilityFlags="flagDefault"-->
+<!--    android:canPerformGestures="true"-->
+<!--    android:canRetrieveWindowContent="true"-->
+<!--    android:description="@string/a11y_desc"-->
+<!--    android:notificationTimeout="100" />-->
+
+
+
+
+
+<!--&lt;!&ndash;<?xml version="1.0" encoding="utf-8"?>&ndash;&gt;-->
+<!--&lt;!&ndash;<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"&ndash;&gt;-->
+<!--&lt;!&ndash;    android:accessibilityEventTypes="typeNone"&ndash;&gt;-->
+<!--&lt;!&ndash;    android:accessibilityFeedbackType="feedbackGeneric"&ndash;&gt;-->
+<!--&lt;!&ndash;    android:accessibilityFlags="flagDefault"&ndash;&gt;-->
+<!--&lt;!&ndash;    android:canPerformGestures="true"&ndash;&gt;-->
+<!--&lt;!&ndash;    android:canRetrieveWindowContent="true"&ndash;&gt;-->
+<!--&lt;!&ndash;    android:description="@string/a11y_desc"&ndash;&gt;-->
+<!--&lt;!&ndash;    android:notificationTimeout="100" />&ndash;&gt;-->
